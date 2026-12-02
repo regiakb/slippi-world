@@ -26,9 +26,13 @@ import { liveTraceDisabled } from "./live-trace";
 
 const HOST = process.env.SPECTATOR_HOST?.trim() || "127.0.0.1";
 const PORT = Number(process.env.SPECTATOR_PORT ?? 51441) || 51441;
-const RECONNECT_MS = 3000;
+const SUPERVISOR_MS = 2000;
+/** A connect attempt that has not been answered after this long is dropped and retried. */
+const CONNECT_TIMEOUT_MS = 5000;
+/** Outside a game, re-handshake after this much silence to make sure the emulator is still there. */
+const IDLE_RECHECK_MS = 20_000;
 /** After this long without any data while "in game", treat the feed as stale (emulator froze/closed). */
-const STALE_MS = 15_000;
+const STALE_MS = 10_000;
 
 export type SpectatorStatus = {
   enabled: boolean;
@@ -53,9 +57,13 @@ class SpectatorFeed {
   private gameEnded = false;
   private startedAtIso: string | null = null;
   private lastDataAtMs: number | null = null;
-  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  private stopped = false;
+  /** Last time anything (handshake, game data, start/end) arrived on the current connection. */
+  private lastActivityAtMs = 0;
+  private attemptStartedAtMs = 0;
+  private supervisor: ReturnType<typeof setInterval> | null = null;
+  private stopped = true;
   private connected = false;
+  private everConnected = false;
   private emulator: { nick: string | null; version: string | null } | null = null;
 
   constructor(private readonly host: string, private readonly port: number) {
@@ -81,59 +89,105 @@ class SpectatorFeed {
     });
   }
 
+  /**
+   * Keeps the feed attached to the emulator for as long as the app runs, no matter how often the
+   * emulator is opened/closed. ENet's own disconnect events are not reliable enough for that (a failed
+   * connect takes ~30 s to report and a vanished server can leave the client stuck), so a supervisor
+   * tick decides on its own when to throw the connection away and start a new one.
+   */
   start() {
+    if (!this.stopped) return;
     this.stopped = false;
-    void this.connect();
+    this.reconnect();
+    this.supervisor = setInterval(() => this.tick(), SUPERVISOR_MS);
   }
 
   stop() {
     this.stopped = true;
-    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-    this.reconnectTimer = null;
-    try {
-      this.conn?.disconnect();
-    } catch {
-      // ignore
+    if (this.supervisor) clearInterval(this.supervisor);
+    this.supervisor = null;
+    this.teardown();
+  }
+
+  private tick() {
+    if (this.stopped) return;
+    const now = Date.now();
+    if (!this.conn) return this.reconnect();
+    if (!this.connected) {
+      // Emulator not (yet) answering: retry with a fresh socket.
+      if (now - this.attemptStartedAtMs > CONNECT_TIMEOUT_MS) {
+        if (this.everConnected) log(`emulator closed — waiting for it on ${this.host}:${this.port}`);
+        this.everConnected = false;
+        this.reconnect();
+      }
+      return;
     }
+    // Connected. During a game data arrives every frame; silence means the emulator froze or closed.
+    // Outside a game the server is quiet, so periodically re-handshake to prove it is still there
+    // (and to pick up a restarted emulator, which would not know our old session).
+    const silentMs = now - this.lastActivityAtMs;
+    const inGame = this.hasGame && !this.gameEnded;
+    if (silentMs > (inGame ? STALE_MS : IDLE_RECHECK_MS)) this.reconnect();
+  }
+
+  private teardown() {
+    const conn = this.conn;
     this.conn = null;
+    this.connected = false;
+    this.emulator = null;
+    // A new connection replays the current game from its start (cursor 0), so drop partial state.
+    this.stream.restart();
+    this.hasGame = false;
+    this.gameEnded = false;
+    if (!conn) return;
+    try {
+      const raw = conn as unknown as {
+        removeAllListeners?: () => void;
+        peer?: { disconnectNow?: () => void; removeAllListeners?: () => void };
+        destroyClient?: () => void;
+      };
+      raw.removeAllListeners?.();
+      // Detach the peer's listeners first: enet reports a dropped pending connect as an error otherwise.
+      raw.peer?.removeAllListeners?.();
+      raw.peer?.disconnectNow?.();
+      raw.destroyClient?.();
+    } catch {
+      // already gone
+    }
   }
 
-  private scheduleReconnect() {
-    if (this.stopped || this.reconnectTimer) return;
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      void this.connect();
-    }, RECONNECT_MS);
-  }
-
-  private async connect() {
+  private reconnect() {
+    this.teardown();
     if (this.stopped) return;
     const conn = new DolphinConnection();
     this.conn = conn;
+    this.attemptStartedAtMs = Date.now();
 
     conn.on(ConnectionEvent.STATUS_CHANGE, (status) => {
       if (this.conn !== conn) return;
       if (status === ConnectionStatus.CONNECTED) {
-        if (!this.connected) log(`connected to ${this.host}:${this.port}`);
+        this.lastActivityAtMs = Date.now();
+        if (!this.connected && !this.everConnected) log(`connected to ${this.host}:${this.port}`);
         this.connected = true;
+        this.everConnected = true;
       } else if (status === ConnectionStatus.DISCONNECTED) {
-        if (this.connected) log("disconnected");
-        this.connected = false;
-        this.emulator = null;
-        // A new connection replays from the current game's start (cursor 0), so drop partial state.
-        this.stream.restart();
-        this.hasGame = false;
-        this.gameEnded = false;
-        this.conn = null;
-        this.scheduleReconnect();
+        // Let the supervisor start a new attempt on its next tick.
+        this.teardown();
       }
     });
     conn.on(ConnectionEvent.HANDSHAKE, (details) => {
-      this.emulator = { nick: details.consoleNick || null, version: details.version || null };
-      log("handshake", this.emulator);
+      if (this.conn !== conn) return;
+      this.lastActivityAtMs = Date.now();
+      const emu = { nick: details.consoleNick || null, version: details.version || null };
+      if (!this.emulator) log("handshake", emu);
+      this.emulator = emu;
+    });
+    conn.on(ConnectionEvent.MESSAGE, () => {
+      if (this.conn === conn) this.lastActivityAtMs = Date.now();
     });
     conn.on(ConnectionEvent.DATA, (data) => {
-      this.lastDataAtMs = Date.now();
+      if (this.conn !== conn) return;
+      this.lastActivityAtMs = this.lastDataAtMs = Date.now();
       try {
         this.stream.process(data);
       } catch {
@@ -144,13 +198,11 @@ class SpectatorFeed {
       // Cursor mismatches etc. — the stream keeps going.
     });
 
-    try {
-      await conn.connect(this.host, this.port);
-    } catch (err) {
+    conn.connect(this.host, this.port).catch((err) => {
+      if (this.conn !== conn) return;
       log("connect failed:", err instanceof Error ? err.message : String(err));
-      if (this.conn === conn) this.conn = null;
-      this.scheduleReconnect();
-    }
+      this.teardown();
+    });
   }
 
   status(): SpectatorStatus {

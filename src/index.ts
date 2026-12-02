@@ -652,6 +652,7 @@ const server = Bun.serve({
             tr.finish({ active: false, reason: "no_directories" });
             return json({
               watchPaths,
+              spectator,
               staleMs: LIVE_STALE_MS,
               active: false,
               reason: "no_directories",
@@ -664,6 +665,7 @@ const server = Bun.serve({
             tr.finish({ active: false, reason: "no_slp_files" });
             return json({
               watchPaths,
+              spectator,
               staleMs: LIVE_STALE_MS,
               active: false,
               reason: "no_slp_files",

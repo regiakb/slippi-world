@@ -1058,11 +1058,21 @@ async function loadLive() {
     return `<h3 class="live-opp-title">LAST OPPONENT</h3>${oppBody}`;
   }
 
-  function liveStatusBanner(playing) {
+  function liveFeedLine(L) {
+    const sp = L?.spectator;
+    if (!sp?.enabled) return "";
+    const where = `${escAttr(sp.host ?? "")}:${escAttr(String(sp.port ?? ""))}`;
+    const txt = sp.connected
+      ? `● Live feed connected to the emulator (${escAttr(sp.emulator?.nick || "Melee Unlocked / Slippi")} · ${where})`
+      : `○ Waiting for Melee Unlocked / Slippi Dolphin on ${where} — connects automatically when the game is open`;
+    return `<p class="hint" style="margin:.25rem 0 0">${txt}</p>`;
+  }
+
+  function liveStatusBanner(playing, L) {
     if (playing) {
-      return `<div class="live-page-status live-page-status--playing" role="status"><p class="live-page-status-msg"><span class="live-page-status-k">Status:</span> Playing! Good Luck!</p></div>`;
+      return `<div class="live-page-status live-page-status--playing" role="status"><p class="live-page-status-msg"><span class="live-page-status-k">Status:</span> Playing! Good Luck!</p>${liveFeedLine(L)}</div>`;
     }
-    return `<div class="live-page-status live-page-status--waiting" role="status"><p class="live-page-status-msg"><span class="live-page-status-k">Status:</span> Waiting for a new game...</p></div>`;
+    return `<div class="live-page-status live-page-status--waiting" role="status"><p class="live-page-status-msg"><span class="live-page-status-k">Status:</span> Waiting for a new game...</p>${liveFeedLine(L)}</div>`;
   }
 
   const paint = async () => {
@@ -1095,7 +1105,7 @@ async function loadLive() {
       const oppSection = liveOpponentBlock(L);
 
       body = `
-        ${liveStatusBanner(true)}
+        ${liveStatusBanner(true, L)}
         <div class="live-match">
           <h3>Current match</h3>
           <p><b>Stage:</b> ${stageName(g.stageId)} · <b>Teams:</b> ${g.isTeams ? "yes" : "no"}</p>
@@ -1109,12 +1119,12 @@ async function loadLive() {
         ${oppSection}`;
     } else if (L.reason === "game_finished") {
       pollMs = 1300;
-      body = `${liveStatusBanner(false)}
+      body = `${liveStatusBanner(false, L)}
         ${liveOpponentBlock(L)}`;
     } else if (L.parseError) {
       pollMs = L.fileHot !== false ? 1200 : 2800;
       body = `
-        ${liveStatusBanner(false)}
+        ${liveStatusBanner(false, L)}
         <div class="live-parse-error">
           <p><code>${escAttr(L.file?.path ?? "")}</code></p>
           <p class="hint">Last touched: <b>${fmtDuration(L.file?.ageMs)}</b> ago</p>
@@ -1123,11 +1133,11 @@ async function loadLive() {
         </div>`;
     } else if (!L.active && (L.reason === "no_directories" || L.reason === "no_slp_files")) {
       pollMs = 5000;
-      body = `${liveStatusBanner(false)}
+      body = `${liveStatusBanner(false, L)}
         <p class="hint" style="margin-top:.75rem">${escAttr(L.hint ?? "")}</p>`;
     } else {
       pollMs = 4000;
-      body = `${liveStatusBanner(false)}
+      body = `${liveStatusBanner(false, L)}
         <p class="hint" style="margin-top:.75rem">${escAttr(L.hint ?? "")}</p>`;
     }
 
