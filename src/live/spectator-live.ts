@@ -1,309 +1,176 @@
-import {
-  Command,
-  ConnectionEvent,
-  ConnectionStatus,
-  DolphinConnection,
-  SlpParser,
-  SlpStream,
-  SlpStreamEvent,
-  SlpStreamMode,
-} from "@slippi/slippi-js/node";
-import type { LivePlayer, LiveSnapshotOk } from "../parser/live-snapshot";
-import { resolvePlayerIdentity } from "../parser/player-identity";
-import { liveTraceDisabled } from "./live-trace";
-
 /**
- * Live game feed straight from the emulator's Slippi spectator server (ENet, default 127.0.0.1:51441).
+ * Live game feed straight from the emulator's Slippi spectator server (ENet, default 127.0.0.1:51441):
+ * Melee Unlocked writes the .slp only when the game ends, Slippi Dolphin serves the same feed.
  *
- * Slippi Dolphin streams the replay to disk while the game is played, so tailing the newest .slp works
- * there. Melee Unlocked instead keeps the replay in memory and writes the whole .slp in one go when the
- * game ends ("replay: recording written to … (N bytes, 1 ms)"), so the file-based live view only ever saw
- * finished games. Both emulators serve the same spectator protocol the Slippi Launcher uses, so we
- * subscribe to it and parse the event stream as it arrives. The file watcher stays as a fallback.
+ * The connection runs in a worker (spectator.worker.ts). This module keeps the latest state it reports
+ * and supervises it: if the worker stops reporting, or stays disconnected without making new attempts,
+ * it is terminated and replaced. restartSpectatorFeed() does the same on demand (Live "Reconnect" button).
+ * If workers are unavailable the feed runs on the main thread instead.
  *
  * Env: SPECTATOR_HOST (default 127.0.0.1), SPECTATOR_PORT (default 51441), SPECTATOR=0 to disable.
  */
+import type { LiveSnapshotOk } from "../parser/live-snapshot";
+import { liveTraceDisabled } from "./live-trace";
+import { HOST, PORT, SpectatorFeed, type SpectatorStatus } from "./spectator-feed";
+import { workerUrl } from "../worker-url";
 
-const HOST = process.env.SPECTATOR_HOST?.trim() || "127.0.0.1";
-const PORT = Number(process.env.SPECTATOR_PORT ?? 51441) || 51441;
-const SUPERVISOR_MS = 2000;
-/** A connect attempt that has not been answered after this long is dropped and retried. */
-const CONNECT_TIMEOUT_MS = 5000;
-/** Outside a game, re-handshake after this much silence to make sure the emulator is still there. */
-const IDLE_RECHECK_MS = 20_000;
-/** After this long without any data while "in game", treat the feed as stale (emulator froze/closed). */
-const STALE_MS = 10_000;
+export type { SpectatorStatus } from "./spectator-feed";
 
-export type SpectatorStatus = {
-  enabled: boolean;
-  host: string;
-  port: number;
-  connected: boolean;
-  emulator: { nick: string | null; version: string | null } | null;
-  /** A game's Game Start block has been received and its Game End has not. */
-  inGame: boolean;
-  lastDataAtMs: number | null;
-};
+const WATCHDOG_MS = 3000;
+/** Worker silent for this long → assume it is wedged. */
+const HEARTBEAT_TIMEOUT_MS = 10_000;
+/** Disconnected and no new connect attempt for this long → the retry loop is stuck. */
+const STUCK_ATTEMPT_MS = 20_000;
+/** A reported snapshot older than this is not shown as live. */
+const SNAPSHOT_MAX_AGE_MS = 3000;
+
+type WorkerState = { at: number; status: SpectatorStatus; snapshot: LiveSnapshotOk | null };
+
+let worker: Worker | null = null;
+let inlineFeed: SpectatorFeed | null = null;
+let state: WorkerState | null = null;
+let startedAtMs = 0;
+let restarts = 0;
+let lastRestartReason: string | null = null;
+let watchdog: ReturnType<typeof setInterval> | null = null;
+let workersUnavailable = false;
+/** Worker spawns in a row that died before their first report; after a few, run the feed inline. */
+let failedSpawns = 0;
 
 function log(...args: unknown[]) {
   if (!liveTraceDisabled()) console.log("[spectator]", ...args);
 }
-
-class SpectatorFeed {
-  private conn: DolphinConnection | null = null;
-  private stream = new SlpStream({ mode: SlpStreamMode.AUTO, suppressErrors: true });
-  private parser = new SlpParser();
-  private hasGame = false;
-  private gameEnded = false;
-  private startedAtIso: string | null = null;
-  private lastDataAtMs: number | null = null;
-  /** Last time anything (handshake, game data, start/end) arrived on the current connection. */
-  private lastActivityAtMs = 0;
-  private attemptStartedAtMs = 0;
-  private supervisor: ReturnType<typeof setInterval> | null = null;
-  private stopped = true;
-  private connected = false;
-  private everConnected = false;
-  private emulator: { nick: string | null; version: string | null } | null = null;
-
-  constructor(private readonly host: string, private readonly port: number) {
-    this.stream.on(SlpStreamEvent.COMMAND, ({ command, payload }) => {
-      if (command === Command.MESSAGE_SIZES) {
-        // Every game starts with the Event Payloads command: reset per-game state.
-        this.parser.reset();
-        this.hasGame = true;
-        this.gameEnded = false;
-        this.startedAtIso = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
-        return;
-      }
-      try {
-        this.parser.handleCommand(command, payload);
-      } catch {
-        // Malformed / partial event — keep the feed alive.
-      }
-      if (command === Command.GAME_START) log("game start");
-      if (command === Command.GAME_END) {
-        this.gameEnded = true;
-        log("game end");
-      }
-    });
-  }
-
-  /**
-   * Keeps the feed attached to the emulator for as long as the app runs, no matter how often the
-   * emulator is opened/closed. ENet's own disconnect events are not reliable enough for that (a failed
-   * connect takes ~30 s to report and a vanished server can leave the client stuck), so a supervisor
-   * tick decides on its own when to throw the connection away and start a new one.
-   */
-  start() {
-    if (!this.stopped) return;
-    this.stopped = false;
-    this.reconnect();
-    this.supervisor = setInterval(() => this.tick(), SUPERVISOR_MS);
-  }
-
-  stop() {
-    this.stopped = true;
-    if (this.supervisor) clearInterval(this.supervisor);
-    this.supervisor = null;
-    this.teardown();
-  }
-
-  private tick() {
-    if (this.stopped) return;
-    const now = Date.now();
-    if (!this.conn) return this.reconnect();
-    if (!this.connected) {
-      // Emulator not (yet) answering: retry with a fresh socket.
-      if (now - this.attemptStartedAtMs > CONNECT_TIMEOUT_MS) {
-        if (this.everConnected) log(`emulator closed — waiting for it on ${this.host}:${this.port}`);
-        this.everConnected = false;
-        this.reconnect();
-      }
-      return;
-    }
-    // Connected. During a game data arrives every frame; silence means the emulator froze or closed.
-    // Outside a game the server is quiet, so periodically re-handshake to prove it is still there
-    // (and to pick up a restarted emulator, which would not know our old session).
-    const silentMs = now - this.lastActivityAtMs;
-    const inGame = this.hasGame && !this.gameEnded;
-    if (silentMs > (inGame ? STALE_MS : IDLE_RECHECK_MS)) this.reconnect();
-  }
-
-  private teardown() {
-    const conn = this.conn;
-    this.conn = null;
-    this.connected = false;
-    this.emulator = null;
-    // A new connection replays the current game from its start (cursor 0), so drop partial state.
-    this.stream.restart();
-    this.hasGame = false;
-    this.gameEnded = false;
-    if (!conn) return;
-    try {
-      const raw = conn as unknown as {
-        removeAllListeners?: () => void;
-        peer?: { disconnectNow?: () => void; removeAllListeners?: () => void };
-        destroyClient?: () => void;
-      };
-      raw.removeAllListeners?.();
-      // Detach the peer's listeners first: enet reports a dropped pending connect as an error otherwise.
-      raw.peer?.removeAllListeners?.();
-      raw.peer?.disconnectNow?.();
-      raw.destroyClient?.();
-    } catch {
-      // already gone
-    }
-  }
-
-  private reconnect() {
-    this.teardown();
-    if (this.stopped) return;
-    const conn = new DolphinConnection();
-    this.conn = conn;
-    this.attemptStartedAtMs = Date.now();
-
-    conn.on(ConnectionEvent.STATUS_CHANGE, (status) => {
-      if (this.conn !== conn) return;
-      if (status === ConnectionStatus.CONNECTED) {
-        this.lastActivityAtMs = Date.now();
-        if (!this.connected && !this.everConnected) log(`connected to ${this.host}:${this.port}`);
-        this.connected = true;
-        this.everConnected = true;
-      } else if (status === ConnectionStatus.DISCONNECTED) {
-        // Let the supervisor start a new attempt on its next tick.
-        this.teardown();
-      }
-    });
-    conn.on(ConnectionEvent.HANDSHAKE, (details) => {
-      if (this.conn !== conn) return;
-      this.lastActivityAtMs = Date.now();
-      const emu = { nick: details.consoleNick || null, version: details.version || null };
-      if (!this.emulator) log("handshake", emu);
-      this.emulator = emu;
-    });
-    conn.on(ConnectionEvent.MESSAGE, () => {
-      if (this.conn === conn) this.lastActivityAtMs = Date.now();
-    });
-    conn.on(ConnectionEvent.DATA, (data) => {
-      if (this.conn !== conn) return;
-      this.lastActivityAtMs = this.lastDataAtMs = Date.now();
-      try {
-        this.stream.process(data);
-      } catch {
-        // suppressErrors is on; just in case
-      }
-    });
-    conn.on(ConnectionEvent.ERROR, () => {
-      // Cursor mismatches etc. — the stream keeps going.
-    });
-
-    conn.connect(this.host, this.port).catch((err) => {
-      if (this.conn !== conn) return;
-      log("connect failed:", err instanceof Error ? err.message : String(err));
-      this.teardown();
-    });
-  }
-
-  status(): SpectatorStatus {
-    return {
-      enabled: true,
-      host: this.host,
-      port: this.port,
-      connected: this.connected,
-      emulator: this.emulator,
-      inGame: this.isInGame(),
-      lastDataAtMs: this.lastDataAtMs,
-    };
-  }
-
-  private isInGame(): boolean {
-    if (!this.connected || !this.hasGame || this.gameEnded) return false;
-    if (!this.parser.getSettings()) return false;
-    if (this.lastDataAtMs != null && Date.now() - this.lastDataAtMs > STALE_MS) return false;
-    return true;
-  }
-
-  /** Snapshot of the game in progress, shaped like the file-based live snapshot. */
-  snapshot(): LiveSnapshotOk | null {
-    if (!this.isInGame()) return null;
-    const settings = this.parser.getSettings();
-    if (!settings) return null;
-
-    const endStocks = new Map<number, number>();
-    const percent = new Map<number, number>();
-    const latest = this.parser.getLatestFrame();
-    for (const [idx, fd] of Object.entries(latest?.players ?? {})) {
-      const post = (fd as { post?: { stocksRemaining?: number | null; percent?: number | null } } | undefined)?.post;
-      if (typeof post?.stocksRemaining === "number") endStocks.set(Number(idx), post.stocksRemaining);
-      if (typeof post?.percent === "number") percent.set(Number(idx), post.percent);
-    }
-
-    const players: LivePlayer[] = (settings.players ?? []).map((p) => {
-      const { displayName, connectCode } = resolvePlayerIdentity(p, null);
-      return {
-        port: p.playerIndex,
-        characterId: p.characterId ?? null,
-        characterColor: p.characterColor ?? null,
-        displayName,
-        connectCode,
-        startStocks: p.startStocks ?? null,
-        endStocks: endStocks.get(p.playerIndex) ?? null,
-        percent: percent.get(p.playerIndex) ?? null,
-      };
-    });
-
-    return {
-      ok: true,
-      filePath: `spectator://${this.host}:${this.port}`,
-      gameEnded: false,
-      game: {
-        stageId: settings.stageId ?? null,
-        // Same meaning as metadata.lastFrame in a finished replay (frame index, starts at -123).
-        durationFrames: Math.max(0, this.parser.getLatestFrameNumber()),
-        platform: "dolphin",
-        slpVersion: settings.slpVersion ?? null,
-        isTeams: settings.isTeams ?? false,
-        playedAt: this.startedAtIso,
-      },
-      players,
-    };
-  }
-}
-
-let feed: SpectatorFeed | null = null;
 
 function spectatorDisabled(): boolean {
   const v = (process.env.SPECTATOR ?? "1").toLowerCase();
   return v === "0" || v === "false" || v === "off";
 }
 
+function spawn() {
+  state = null;
+  startedAtMs = Date.now();
+  if (!workersUnavailable) {
+    try {
+      const w = new Worker(workerUrl("live/spectator.worker.ts"), { type: "module" });
+      w.onmessage = (ev: MessageEvent<{ type: string } & Partial<WorkerState> & { error?: string }>) => {
+        if (worker !== w) return;
+        if (ev.data?.type === "state" && ev.data.status) {
+          failedSpawns = 0;
+          state = { at: Date.now(), status: ev.data.status, snapshot: ev.data.snapshot ?? null };
+        }
+      };
+      w.onerror = (ev) => {
+        if (worker !== w) return;
+        lastRestartReason = `worker error: ${(ev as ErrorEvent).message ?? "unknown"}`;
+        log(lastRestartReason);
+        if (!state && ++failedSpawns >= 3) {
+          workersUnavailable = true;
+          log("worker keeps failing to start; running the live feed on the main thread");
+        }
+        // The watchdog will replace it.
+        state = null;
+        startedAtMs = 0;
+      };
+      worker = w;
+      return;
+    } catch (err) {
+      workersUnavailable = true;
+      log("workers unavailable, running the feed on the main thread:", err instanceof Error ? err.message : err);
+    }
+  }
+  inlineFeed = new SpectatorFeed(HOST, PORT);
+  inlineFeed.start();
+}
+
+function kill() {
+  const w = worker;
+  worker = null;
+  if (w) {
+    try {
+      w.postMessage({ type: "stop" });
+    } catch {
+      // ignore
+    }
+    setTimeout(() => {
+      try {
+        w.terminate();
+      } catch {
+        // ignore
+      }
+    }, 300);
+  }
+  inlineFeed?.stop();
+  inlineFeed = null;
+  state = null;
+}
+
+function currentStatus(): SpectatorStatus | null {
+  if (inlineFeed) return inlineFeed.status();
+  return state?.status ?? null;
+}
+
+function watchdogTick() {
+  if (!worker && !inlineFeed) return restartSpectatorFeed("not running");
+  if (inlineFeed) {
+    const st = inlineFeed.status();
+    if (!st.connected && st.lastAttemptAtMs != null && Date.now() - st.lastAttemptAtMs > STUCK_ATTEMPT_MS) {
+      restartSpectatorFeed("retry loop stuck");
+    }
+    return;
+  }
+  const now = Date.now();
+  const lastBeat = state?.at ?? startedAtMs;
+  if (now - lastBeat > HEARTBEAT_TIMEOUT_MS) return restartSpectatorFeed("worker not responding");
+  const st = state?.status;
+  if (st && !st.connected && st.lastAttemptAtMs != null && now - st.lastAttemptAtMs > STUCK_ATTEMPT_MS) {
+    restartSpectatorFeed("retry loop stuck");
+  }
+}
+
 export function startSpectatorFeed() {
-  if (feed || spectatorDisabled()) return;
-  feed = new SpectatorFeed(HOST, PORT);
-  feed.start();
+  if (spectatorDisabled() || watchdog) return;
+  spawn();
+  watchdog = setInterval(watchdogTick, WATCHDOG_MS);
   log(`listening for a Slippi spectator server on ${HOST}:${PORT} (Melee Unlocked / Slippi Dolphin)`);
 }
 
 export function stopSpectatorFeed() {
-  feed?.stop();
-  feed = null;
+  if (watchdog) clearInterval(watchdog);
+  watchdog = null;
+  kill();
 }
 
-export function getSpectatorStatus(): SpectatorStatus {
-  return (
-    feed?.status() ?? {
-      enabled: false,
-      host: HOST,
-      port: PORT,
-      connected: false,
-      emulator: null,
-      inGame: false,
-      lastDataAtMs: null,
-    }
-  );
+/** Throw away the connection (and its ENet instance) and start a fresh one. */
+export function restartSpectatorFeed(reason = "manual") {
+  if (spectatorDisabled()) return;
+  restarts++;
+  lastRestartReason = reason;
+  log(`restarting live feed (${reason})`);
+  kill();
+  spawn();
+  if (!watchdog) watchdog = setInterval(watchdogTick, WATCHDOG_MS);
+}
+
+export function getSpectatorStatus(): SpectatorStatus & { lastRestartReason: string | null } {
+  const base: SpectatorStatus = currentStatus() ?? {
+    enabled: !spectatorDisabled(),
+    host: HOST,
+    port: PORT,
+    connected: false,
+    emulator: null,
+    inGame: false,
+    lastDataAtMs: null,
+    attempts: 0,
+    lastAttemptAtMs: null,
+    lastError: null,
+    restarts: 0,
+    mode: "worker",
+  };
+  return { ...base, restarts, mode: inlineFeed ? "inline" : "worker", lastRestartReason };
 }
 
 export function getSpectatorSnapshot(): LiveSnapshotOk | null {
-  return feed?.snapshot() ?? null;
+  if (inlineFeed) return inlineFeed.snapshot();
+  if (!state || Date.now() - state.at > SNAPSHOT_MAX_AGE_MS) return null;
+  return state.snapshot;
 }

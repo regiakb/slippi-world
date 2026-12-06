@@ -10,7 +10,13 @@ import {
 import { parseLiveReplay } from "./parser/live-snapshot";
 import { setSlpWinner } from "./parser/slp-edit";
 import { findNewestSlpWithMtime } from "./live/replay-watch";
-import { getSpectatorSnapshot, getSpectatorStatus, startSpectatorFeed, stopSpectatorFeed } from "./live/spectator-live";
+import {
+  getSpectatorSnapshot,
+  getSpectatorStatus,
+  restartSpectatorFeed,
+  startSpectatorFeed,
+  stopSpectatorFeed,
+} from "./live/spectator-live";
 import { logLiveStartupHint, startLiveTrace } from "./live/live-trace";
 import index from "../frontend/index.html";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
@@ -607,6 +613,16 @@ const server = Bun.serve({
     },
 
     // ── live replay (newest “hot” .slp under watch dirs) ──────────────────────
+    // Live "Reconnect to the game" button: throw away the spectator connection and start a fresh one.
+    "/api/live/reconnect": {
+      async POST() {
+        restartSpectatorFeed("manual");
+        // Give the new connection a moment so the response already says whether the game answered.
+        for (let i = 0; i < 12 && !getSpectatorStatus().connected; i++) await Bun.sleep(250);
+        return json({ ok: true, spectator: getSpectatorStatus() });
+      },
+    },
+
     "/api/live": {
       async GET() {
         const tr = startLiveTrace();

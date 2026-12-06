@@ -3,6 +3,7 @@ import { join, extname } from "path";
 import { cpus } from "os";
 import { getDb } from "../db/schema";
 import { relinkIfKnownGame } from "../db/maintenance";
+import { workerUrl } from "../worker-url";
 import { parseSlp } from "./worker";
 import type { ParseResult, ParseError, ParseMode } from "./worker";
 
@@ -85,7 +86,7 @@ class ParserWorkerPool {
     if (this.initialized) return;
     this.initialized = true;
     for (let i = 0; i < this.workerCount; i++) {
-      const worker = new Worker(new URL("./parse.worker.ts", import.meta.url).href, { type: "module" });
+      const worker = new Worker(workerUrl("parser/parse.worker.ts"), { type: "module" });
       worker.onmessage = (ev: MessageEvent<{ id: number; idx: number; result: ParseResult | ParseError }>) => {
         const msg = this.pending.get(ev.data.id);
         if (!msg) return;

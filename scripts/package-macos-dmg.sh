@@ -16,10 +16,10 @@ mkdir -p "$DIST_DIR"
 
 if [[ "$(uname -m)" == "arm64" ]]; then
   BIN_PATH="$DIST_DIR/slippi-world-macos-arm64"
-  bun build --compile "$ROOT_DIR/src/index.ts" --target=bun-darwin-arm64 --outfile "$BIN_PATH"
+  bun build --compile "$ROOT_DIR/src/index.ts" "$ROOT_DIR/src/live/spectator.worker.ts" "$ROOT_DIR/src/parser/parse.worker.ts" --target=bun-darwin-arm64 --outfile "$BIN_PATH"
 else
   BIN_PATH="$DIST_DIR/slippi-world-macos-x64"
-  bun build --compile "$ROOT_DIR/src/index.ts" --target=bun-darwin-x64 --outfile "$BIN_PATH"
+  bun build --compile "$ROOT_DIR/src/index.ts" "$ROOT_DIR/src/live/spectator.worker.ts" "$ROOT_DIR/src/parser/parse.worker.ts" --target=bun-darwin-x64 --outfile "$BIN_PATH"
 fi
 
 rm -rf "$STAGE_DIR"

@@ -11,7 +11,7 @@ BIN_PATH="$DIST_DIR/slippi-world-linux-x64"
 mkdir -p "$DIST_DIR/tools"
 
 echo "Building Linux binary..."
-bun build --compile "$ROOT_DIR/src/index.ts" --target=bun-linux-x64 --outfile "$BIN_PATH"
+bun build --compile "$ROOT_DIR/src/index.ts" "$ROOT_DIR/src/live/spectator.worker.ts" "$ROOT_DIR/src/parser/parse.worker.ts" --target=bun-linux-x64 --outfile "$BIN_PATH"
 
 echo "Preparing AppDir..."
 rm -rf "$APP_DIR"

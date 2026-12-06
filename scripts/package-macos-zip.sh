@@ -36,7 +36,7 @@ make_zip() {
   local zip_path="$DIST_DIR/SlippiWorld-macos-$slug.zip"
 
   echo "Building macOS $slug ($bun_target)..."
-  bun build --compile "$ROOT_DIR/src/index.ts" --target="$bun_target" --outfile "$bin_path"
+  bun build --compile "$ROOT_DIR/src/index.ts" "$ROOT_DIR/src/live/spectator.worker.ts" "$ROOT_DIR/src/parser/parse.worker.ts" --target="$bun_target" --outfile "$bin_path"
 
   rm -rf "$stage"
   mkdir -p "$stage/$APP_NAME.app/Contents/MacOS" "$stage/$APP_NAME.app/Contents/Resources"

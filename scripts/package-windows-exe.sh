@@ -13,7 +13,7 @@ WIN_SFX_STUB="$DIST_DIR/tools/lzma-sdk/bin/7zSD.sfx"
 
 mkdir -p "$DIST_DIR"
 mkdir -p "$DIST_DIR/tools"
-bun build --compile "$ROOT_DIR/src/index.ts" --target=bun-windows-x64 --outfile "$BIN_PATH"
+bun build --compile "$ROOT_DIR/src/index.ts" "$ROOT_DIR/src/live/spectator.worker.ts" "$ROOT_DIR/src/parser/parse.worker.ts" --target=bun-windows-x64 --outfile "$BIN_PATH"
 
 if [ ! -f "$WIN_SFX_STUB" ]; then
   curl -L "https://www.7-zip.org/a/lzma2501.7z" -o "$DIST_DIR/tools/lzma-sdk.7z"
