@@ -1058,40 +1058,23 @@ async function loadLive() {
     return `<h3 class="live-opp-title">LAST OPPONENT</h3>${oppBody}`;
   }
 
+  // Connected: nothing extra. Not connected: a short note and the Reconnect button.
   function liveFeedLine(L) {
     const sp = L?.spectator;
-    if (!sp?.enabled) return "";
-    const where = `${escAttr(sp.host ?? "")}:${escAttr(String(sp.port ?? ""))}`;
-    const txt = sp.connected
-      ? `<span style="color:var(--accent)">●</span> Connected to the game (${escAttr(sp.emulator?.nick || "Melee Unlocked / Slippi")} · ${where})`
-      : `○ Not connected to the game on ${where} — it connects automatically when Melee Unlocked / Slippi Dolphin is open`;
+    if (!sp?.enabled || sp.connected) return "";
     const busy = window._liveReconnecting;
-    const btn = `<button class="btn-primary" style="margin-left:.6rem;padding:.2rem .7rem" onclick="liveReconnect()" ${busy ? "disabled" : ""}>${busy ? "Connecting…" : "Reconnect to game"}</button>`;
-    const diag = [
-      sp.attempts != null ? `attempts ${sp.attempts}` : "",
-      sp.restarts ? `restarts ${sp.restarts}` : "",
-      sp.lastRestartReason ? `last restart: ${escAttr(sp.lastRestartReason)}` : "",
-      sp.lastError ? `last error: ${escAttr(sp.lastError)}` : "",
-      sp.mode === "inline" ? "main-thread mode" : "",
-    ].filter(Boolean).join(" · ");
-    const msg = window._liveReconnectMsg ? `<br><span>${escAttr(window._liveReconnectMsg)}</span>` : "";
-    return `<p class="hint" style="margin:.35rem 0 0;display:flex;align-items:center;flex-wrap:wrap;gap:.25rem">${txt}${btn}</p>
-      <p class="hint" style="margin:.15rem 0 0;font-size:.8em;opacity:.75">${diag}${msg}</p>`;
+    return `<p class="hint" style="margin:.35rem 0 0;display:flex;align-items:center;gap:.6rem">○ Not connected
+      <button class="btn-primary" style="padding:.2rem .7rem" onclick="liveReconnect()" ${busy ? "disabled" : ""}>${busy ? "Connecting…" : "Reconnect to game"}</button></p>`;
   }
 
   window.liveReconnect = async () => {
     window._liveReconnecting = true;
-    window._liveReconnectMsg = "";
     try {
-      const r = await api("/live/reconnect", { method: "POST" });
-      window._liveReconnectMsg = r?.spectator?.connected
-        ? "Reconnected."
-        : "No answer from the game yet. Is Melee Unlocked open with slippi_spectator 1? It keeps retrying.";
+      await api("/live/reconnect", { method: "POST" });
     } catch (e) {
-      window._liveReconnectMsg = "Reconnect failed: " + (e?.message ?? e);
+      console.error(e);
     } finally {
       window._liveReconnecting = false;
-      setTimeout(() => { window._liveReconnectMsg = ""; }, 8000);
     }
   };
 
